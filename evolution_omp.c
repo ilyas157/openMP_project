@@ -21,6 +21,7 @@
 #include<float.h>
 #include<stdbool.h>
 #include<sys/time.h>
+#include<omp.h>
 
 #define PRECISION			1000000
 #define ENERGY_NEED_TO_LIVE		PRECISION / 10
@@ -167,6 +168,8 @@ void init_culture( int rows, int columns, int **culture, short **culture_cells )
 		fprintf(stderr,"-- Error allocating culture structures for size: %d x %d \n", rows, columns );
 		exit( EXIT_FAILURE );
 	}
+	// OpenMP: rows are independent -> split the rows among the threads
+	#pragma omp parallel for private(j)
 	for( i=0; i<rows; i++ )
 		for( j=0; j<columns; j++ ) 
 			accessMat( culture_ptr, i, j ) = 0;
@@ -199,6 +202,8 @@ void cell_init( Cell *cell, int rows, int columns ) {
  */
 void init_cells( Cell *cells, int num_cells, int rows, int columns ) {
 	int i;
+	// OpenMP: each cell uses only its own random sequence -> independent iterations
+	#pragma omp parallel for
 	for( i=0; i<num_cells; i++ )
 		cell_init( &cells[i], rows, columns );
 }
@@ -206,6 +211,9 @@ void init_cells( Cell *cells, int num_cells, int rows, int columns ) {
 /*
  * Function: Drop new food sources in a rectangular region of the culture
  * 	(the whole culture is the region: row0=0, col0=0, size_rows=rows, size_cols=columns)
+ * 	NOT parallelized: all the iterations take numbers from the same random
+ * 	sequence (random_seq), and they must be taken in the same order as in the
+ * 	sequential code, or the simulation results change.
  */
 void spread_food( int *culture, int columns, int row0, int col0, int size_rows, int size_cols, 
 		float density, float level, unsigned short *random_seq ) {
@@ -224,6 +232,8 @@ void spread_food( int *culture, int columns, int row0, int col0, int size_rows, 
  */
 void clear_culture_cells( short *culture_cells, int rows, int columns ) {
 	int i, j;
+	// OpenMP: rows are independent -> split the rows among the threads
+	#pragma omp parallel for private(j)
 	for( i=0; i<rows; i++ )
 		for( j=0; j<columns; j++ ) 
 			accessMat( culture_cells, i, j ) = 0;
@@ -284,22 +294,32 @@ int move_cells( Cell *cells, int num_cells, int rows, int columns, int *culture,
 		int *food_to_share, Statistics *sim_stat ) {
 	int i;
 	int step_dead_cells = 0;
+	int max_age = sim_stat->history_max_age;
+	/* OpenMP: each cell uses its own random sequence -> independent iterations
+	 * 	- step_dead_cells: each thread counts its own dead cells, summed at the end (reduction +)
+	 * 	- max_age: each thread keeps its own maximum, combined at the end (reduction max)
+	 * 	- culture_cells: two cells can move to the same position -> atomic
+	 * 	- culture: only read here -> no problem
+	 */
+	#pragma omp parallel for reduction(+:step_dead_cells) reduction(max:max_age)
 	for (i=0; i<num_cells; i++) {
 		if ( cells[i].alive ) {
 			cells[i].age ++;
 			// Statistics: Max age of a cell in the simulation history
-			if ( cells[i].age > sim_stat->history_max_age ) sim_stat->history_max_age = cells[i].age;
+			if ( cells[i].age > max_age ) max_age = cells[i].age;
 
 			if ( ! cell_move( &cells[i], rows, columns ) ) {
 				step_dead_cells ++;
 				continue;
 			}
 			/* Annotate that there is one more cell in this culture position */
+			#pragma omp atomic
 			accessMat( culture_cells, cells[i].pos_row, cells[i].pos_col ) += 1;
 			/* Annotate the amount of food to be shared in this culture position */
 			food_to_share[i] = accessMat( culture, cells[i].pos_row, cells[i].pos_col );
 		}
 	}
+	sim_stat->history_max_age = max_age;
 	return step_dead_cells;
 }
 
@@ -332,14 +352,22 @@ void cell_split( Cell *parent, Cell *child ) {
 
 /*
  * Function: Cell actions: food harvesting and splitting
- * 	New cells are stored in new_cells (room for num_cells). 
+ * 	The child of cell i (if any) is stored in new_cells[i], and has_child[i] = 1.
  * 	Returns the number of new cells created
+ *
+ * 	OpenMP: in the sequential code the child goes to new_cells[step_new_cells-1],
+ * 	so every iteration depends on the counter of the iterations before it.
+ * 	Using new_cells[i] removes this dependence: the iterations are independent.
+ * 	The children are put in order later, in join_cell_lists().
+ * 	step_new_cells is a sum -> reduction(+)
  */
-int cell_actions( Cell *cells, int num_cells, Cell *new_cells, int columns, short *culture_cells, 
-		int *food_to_share, Statistics *sim_stat ) {
+int cell_actions( Cell *cells, int num_cells, Cell *new_cells, char *has_child, int columns, 
+		short *culture_cells, int *food_to_share, Statistics *sim_stat ) {
 	int i;
 	int step_new_cells = 0;
+	#pragma omp parallel for reduction(+:step_new_cells)
 	for (i=0; i<num_cells; i++) {
+		has_child[i] = 0;
 		if ( cells[i].alive ) {
 			/* Food harvesting */
 			int food = food_to_share[i];
@@ -349,12 +377,13 @@ int cell_actions( Cell *cells, int num_cells, Cell *new_cells, int columns, shor
 
 			/* Split cell if the conditions are met: Enough maturity and energy */
 			if ( cells[i].age > 30 && cells[i].storage > ENERGY_NEED_TO_SPLIT ) {
-				sim_stat->history_total_cells ++;
 				step_new_cells ++;
-				cell_split( &cells[i], &new_cells[ step_new_cells-1 ] );
+				has_child[i] = 1;
+				cell_split( &cells[i], &new_cells[i] );
 			}
 		}
 	}
+	sim_stat->history_total_cells += step_new_cells;
 	return step_new_cells;
 }
 
@@ -363,8 +392,12 @@ int cell_actions( Cell *cells, int num_cells, Cell *new_cells, int columns, shor
  */
 void clean_consumed_food( Cell *cells, int num_cells, int columns, int *culture ) {
 	int i;
+	// OpenMP: independent iterations. Two cells at the same position both write 0:
+	// same value, but still a data race for OpenMP -> atomic write
+	#pragma omp parallel for
 	for (i=0; i<num_cells; i++) {
 		if ( cells[i].alive ) {
+			#pragma omp atomic write
 			accessMat( culture, cells[i].pos_row, cells[i].pos_col ) = 0;
 		}
 	}
@@ -373,6 +406,8 @@ void clean_consumed_food( Cell *cells, int num_cells, int columns, int *culture 
 /*
  * Function: Remove dead cells from the list, moving alive cells to the left.
  * 	Reduces the storage space of the list. Returns the new number of cells
+ * 	NOT parallelized: free_position depends on all the iterations before,
+ * 	and the list is changed in place. It is a short, cheap loop.
  */
 int remove_dead_cells( Cell **cells, int num_cells ) {
 	int i;
@@ -393,14 +428,20 @@ int remove_dead_cells( Cell **cells, int num_cells ) {
 
 /*
  * Function: Join the old cells list and the new cells list. Returns the new number of cells
+ * 	The child of cell j is in new_cells[j] when has_child[j] == 1 (see cell_actions).
+ * 	Children are added in the order of their parents, as in the sequential code.
+ * 	NOT parallelized: the position of each child depends on the children before it.
  */
-int join_cell_lists( Cell **cells, int num_cells, Cell *new_cells, int step_new_cells ) {
+int join_cell_lists( Cell **cells, int num_cells, Cell *new_cells, char *has_child, 
+		int old_num_cells, int step_new_cells ) {
 	int j;
 	if ( step_new_cells > 0 ) {
 		*cells = (Cell *)realloc( *cells, sizeof(Cell) * ( num_cells + step_new_cells ) );
-		for (j=0; j<step_new_cells; j++)
-			(*cells)[ num_cells + j ] = new_cells[ j ];
-		num_cells += step_new_cells;
+		for (j=0; j<old_num_cells; j++)
+			if ( has_child[j] ) {
+				(*cells)[ num_cells ] = new_cells[ j ];
+				num_cells ++;
+			}
 	}
 	return num_cells;
 }
@@ -411,6 +452,8 @@ int join_cell_lists( Cell **cells, int num_cells, Cell *new_cells, int step_new_
 int decrease_food( int *culture, int rows, int columns ) {
 	int i, j;
 	int current_max_food = 0;
+	// OpenMP: positions are independent; the maximum is a reduction(max)
+	#pragma omp parallel for private(j) reduction(max:current_max_food)
 	for( i=0; i<rows; i++ )
 		for( j=0; j<columns; j++ ) {
 			accessMat( culture, i, j ) = (int)( accessMat(culture, i, j) * 0.95f ); // Reduce 5%
@@ -591,11 +634,12 @@ int main(int argc, char *argv[]) {
 
 		/* 4.4. Cell actions: space for the list of new cells (maximum number of new cells is num_cells) */
 		Cell *new_cells = (Cell *)malloc( sizeof(Cell) * num_cells );
-		if ( new_cells == NULL ) {
+		char *has_child = (char *)malloc( sizeof(char) * num_cells );	// has_child[i] = 1 if cell i split
+		if ( new_cells == NULL || has_child == NULL ) {
 			fprintf(stderr,"-- Error allocating new cells structures for: %d cells\n", num_cells );
 			exit( EXIT_FAILURE );
 		}
-		int step_new_cells = cell_actions( cells, num_cells, new_cells, columns, culture_cells, food_to_share, &sim_stat );
+		int step_new_cells = cell_actions( cells, num_cells, new_cells, has_child, columns, culture_cells, food_to_share, &sim_stat );
 		num_cells_alive += step_new_cells;
 
 		/* 4.5. Clean ancillary data structures */
@@ -603,11 +647,13 @@ int main(int argc, char *argv[]) {
 		free( food_to_share );
 
 		/* 4.6. Clean dead cells from the original list */
+		int old_num_cells = num_cells;		// size of new_cells and has_child
 		num_cells = remove_dead_cells( &cells, num_cells );
 
 		/* 4.7. Join cell lists: Old and new cells list */
-		num_cells = join_cell_lists( &cells, num_cells, new_cells, step_new_cells );
+		num_cells = join_cell_lists( &cells, num_cells, new_cells, has_child, old_num_cells, step_new_cells );
 		free( new_cells );
+		free( has_child );
 
 		/* 4.8. Decrease non-harvested food */
 		current_max_food = decrease_food( culture, rows, columns );
