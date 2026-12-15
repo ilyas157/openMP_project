@@ -168,7 +168,7 @@ void init_culture( int rows, int columns, int **culture, short **culture_cells )
 		fprintf(stderr,"-- Error allocating culture structures for size: %d x %d \n", rows, columns );
 		exit( EXIT_FAILURE );
 	}
-	// OpenMP: rows are independent -> split the rows among the threads
+	// OpenMP: independent rows so split among the threads
 	#pragma omp parallel for private(j)
 	for( i=0; i<rows; i++ )
 		for( j=0; j<columns; j++ ) 
@@ -202,7 +202,7 @@ void cell_init( Cell *cell, int rows, int columns ) {
  */
 void init_cells( Cell *cells, int num_cells, int rows, int columns ) {
 	int i;
-	// OpenMP: each cell uses only its own random sequence -> independent iterations
+	// OpenMP: cells use only their random sequence ===> independent iterations
 	#pragma omp parallel for
 	for( i=0; i<num_cells; i++ )
 		cell_init( &cells[i], rows, columns );
@@ -211,9 +211,9 @@ void init_cells( Cell *cells, int num_cells, int rows, int columns ) {
 /*
  * Function: Drop new food sources in a rectangular region of the culture
  * 	(the whole culture is the region: row0=0, col0=0, size_rows=rows, size_cols=columns)
- * 	NOT parallelized: all the iterations take numbers from the same random
- * 	sequence (random_seq), and they must be taken in the same order as in the
- * 	sequential code, or the simulation results change.
+ * 	NOT parallelized: The iterations take numbers from the same random
+ * 	sequence (random_seq) and they must be taken in the same order as in the
+ * 	sequential code otherwise we change the resutls
  */
 void spread_food( int *culture, int columns, int row0, int col0, int size_rows, int size_cols, 
 		float density, float level, unsigned short *random_seq ) {
@@ -232,7 +232,7 @@ void spread_food( int *culture, int columns, int row0, int col0, int size_rows, 
  */
 void clear_culture_cells( short *culture_cells, int rows, int columns ) {
 	int i, j;
-	// OpenMP: rows are independent -> split the rows among the threads
+	// OpenMP: independent rows   ====> split among the threads
 	#pragma omp parallel for private(j)
 	for( i=0; i<rows; i++ )
 		for( j=0; j<columns; j++ ) 
@@ -295,12 +295,8 @@ int move_cells( Cell *cells, int num_cells, int rows, int columns, int *culture,
 	int i;
 	int step_dead_cells = 0;
 	int max_age = sim_stat->history_max_age;
-	/* OpenMP: each cell uses its own random sequence -> independent iterations
-	 * 	- step_dead_cells: each thread counts its own dead cells, summed at the end (reduction +)
-	 * 	- max_age: each thread keeps its own maximum, combined at the end (reduction max)
-	 * 	- culture_cells: two cells can move to the same position -> atomic
-	 * 	- culture: only read here -> no problem
-	 */
+	/* each cell has its own random sequence ====> independent iterations.
+ * Reductions for the dead count and max age; atomic because two cells can share a position. */
 	#pragma omp parallel for reduction(+:step_dead_cells) reduction(max:max_age)
 	for (i=0; i<num_cells; i++) {
 		if ( cells[i].alive ) {
@@ -352,14 +348,10 @@ void cell_split( Cell *parent, Cell *child ) {
 
 /*
  * Function: Cell actions: food harvesting and splitting
- * 	The child of cell i (if any) is stored in new_cells[i], and has_child[i] = 1.
+ * 	The child of cell i (if any) goes to new_cells[i], and has_child[i] = 1.
  * 	Returns the number of new cells created
- *
- * 	OpenMP: in the sequential code the child goes to new_cells[step_new_cells-1],
- * 	so every iteration depends on the counter of the iterations before it.
- * 	Using new_cells[i] removes this dependence: the iterations are independent.
- * 	The children are put in order later, in join_cell_lists().
- * 	step_new_cells is a sum -> reduction(+)
+ * 	OpenMP: new_cells[i] instead of new_cells[step_new_cells-1] makes the
+ * 	iterations independent; step_new_cells is a reduction(+)
  */
 int cell_actions( Cell *cells, int num_cells, Cell *new_cells, char *has_child, int columns, 
 		short *culture_cells, int *food_to_share, Statistics *sim_stat ) {
@@ -392,8 +384,7 @@ int cell_actions( Cell *cells, int num_cells, Cell *new_cells, char *has_child, 
  */
 void clean_consumed_food( Cell *cells, int num_cells, int columns, int *culture ) {
 	int i;
-	// OpenMP: independent iterations. Two cells at the same position both write 0:
-	// same value, but still a data race for OpenMP -> atomic write
+	// independent iterations. Two cells at the same position both write 0 ====> atomic write
 	#pragma omp parallel for
 	for (i=0; i<num_cells; i++) {
 		if ( cells[i].alive ) {
@@ -406,7 +397,7 @@ void clean_consumed_food( Cell *cells, int num_cells, int columns, int *culture 
 /*
  * Function: Remove dead cells from the list, moving alive cells to the left.
  * 	Reduces the storage space of the list. Returns the new number of cells
- * 	NOT parallelized: free_position depends on all the iterations before,
+ * 	Not parallelized: free_position depends on all the iterations before,
  * 	and the list is changed in place. It is a short, cheap loop.
  */
 int remove_dead_cells( Cell **cells, int num_cells ) {
@@ -427,10 +418,10 @@ int remove_dead_cells( Cell **cells, int num_cells ) {
 }
 
 /*
- * Function: Join the old cells list and the new cells list. Returns the new number of cells
- * 	The child of cell j is in new_cells[j] when has_child[j] == 1 (see cell_actions).
- * 	Children are added in the order of their parents, as in the sequential code.
- * 	NOT parallelized: the position of each child depends on the children before it.
+	* Function: Join the old cells list and the new cells list. Returns the new number of cells
+  	The child of cell j is in new_cells[j] when has_child[j] == 1 (see cell_actions).
+  	Children are added in the order of their parents, as in the sequential code.
+  	NoT parallelized: the position of each child depends on the children before it.
  */
 int join_cell_lists( Cell **cells, int num_cells, Cell *new_cells, char *has_child, 
 		int old_num_cells, int step_new_cells ) {
